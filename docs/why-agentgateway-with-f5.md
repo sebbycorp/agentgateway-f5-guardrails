@@ -5,8 +5,8 @@ something if every prompt and every response is actually put in front of it. age
 the place where that happens: one enforcement point that all AI traffic already passes
 through, whatever the model, provider or client.
 
-This page covers what we built, the evidence that it works, and an honest list of pros and
-cons. Everything under "Evidence" was captured on 2026-12-11 from a lab gateway running Solo
+This is an art-of-the-possible demonstration. This page covers what we built, the evidence
+that it works, and the pros and cons. Everything under "Evidence" was captured on 2026-12-11 from a lab gateway running Solo
 Enterprise for agentgateway v2026.12.0 against an F5 AI Guardrails tenant.
 
 ## The problem with guardrails on their own

@@ -3,7 +3,8 @@
 Evaluate LLM prompts and responses, and MCP tool calls, with F5 AI Guardrails (formerly
 CalypsoAI).
 
-This guide is for the standalone binary of Solo Enterprise for agentgateway. It was verified
+This guide is an art-of-the-possible walkthrough for the standalone binary of Solo Enterprise
+for agentgateway. It was verified
 on v2026.12.0 against an F5 AI Guardrails cloud tenant.
 
 ## About F5 AI Guardrails
