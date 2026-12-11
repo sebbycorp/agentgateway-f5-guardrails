@@ -275,6 +275,10 @@ class ChunkTests(unittest.TestCase):
         self.assertEqual(rec["outcome"], "reject_unscanned")
         self.assertEqual(len(c.calls), 0)  # over budget: rejected without spending F5 scans
 
+    def test_default_seam_is_wide(self):
+        # the window rescanned at each split must hold a whole injected instruction, not a few words
+        self.assertGreaterEqual(self.saved[1], 2000)
+
     def test_cleared_pieces_are_cached(self):
         c, cache = RecordingClient(), a.ClearedCache()
         text = "word " * 100
@@ -410,24 +414,61 @@ class F5ClientTests(unittest.TestCase):
         self.assertEqual(c.scan("y", "request", {}).outcome, "error")  # breaker open, F5 not called
         self.assertEqual(StubF5.seen, {})
 
-    def test_http_error_classification(self):
+    def _error_stub(self):
+        """F5 stub: `scan_code` for real scans, `probe_codes` (in order, then 200) for probes."""
+        state = {"scan_code": 500, "probe_codes": [], "probes": 0}
+
         class Err(BaseHTTPRequestHandler):
-            code = 500
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                self.send_response(Err.code); self.send_header("Content-Length", "0"); self.end_headers()
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if body.get("input") == "ping":
+                    state["probes"] += 1
+                    code = state["probe_codes"].pop(0) if state["probe_codes"] else 200
+                else:
+                    code = state["scan_code"]
+                data = b'{"id": "p", "result": {"outcome": "cleared", "scannerResults": []}}' if code == 200 else b""
+                self.send_response(code); self.send_header("Content-Length", str(len(data))); self.end_headers()
+                self.wfile.write(data)
+
             def log_message(self, *args):
                 pass
-        srv = HTTPServer(("127.0.0.1", 0), Err)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Err)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            url = "http://127.0.0.1:%d" % srv.server_port
-            for code, want in ((400, "unscanned"), (413, "unscanned"), (429, "unscanned"), (500, "unscanned"),
-                               (401, "error"), (503, "error")):
-                Err.code = code
-                self.assertEqual(a.F5Client(url, "t", "p", breaker=0, retry_backoff=0.01).scan("x", "request", {}).outcome, want, code)
-        finally:
-            srv.shutdown(); srv.server_close()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return "http://127.0.0.1:%d" % srv.server_port, state
+
+    def test_any_http_error_on_a_text_is_unscanned_while_f5_answers_the_probe(self):
+        # Includes 403 and 5xx: a firewall or a crashing scanner can return those for one input.
+        url, state = self._error_stub()
+        for code in (400, 403, 413, 429, 500, 502, 503, 504):
+            state["scan_code"] = code
+            c = a.F5Client(url, "t", "p", breaker=30, retry_backoff=0.01, probe_gap=0.01)
+            self.assertEqual(c.scan("x", "request", {}).outcome, "unscanned", code)
+            self.assertEqual(c._down_until, 0.0, code)
+
+    def test_http_error_is_an_outage_only_when_the_probe_fails_twice(self):
+        url, state = self._error_stub()
+        state["scan_code"] = 503
+        state["probe_codes"] = [503, 503]
+        c = a.F5Client(url, "t", "p", breaker=30, probe_gap=0.01)
+        self.assertEqual(c.scan("x", "request", {}).outcome, "error")
+        self.assertGreater(c._down_until, 0.0)
+        self.assertEqual(state["probes"], 2)
+
+    def test_one_failed_probe_is_not_an_outage(self):
+        url, state = self._error_stub()
+        state["scan_code"] = 503
+        state["probe_codes"] = [503]  # first probe fails, second succeeds
+        c = a.F5Client(url, "t", "p", breaker=30, probe_gap=0.01)
+        self.assertEqual(c.scan("x", "request", {}).outcome, "unscanned")
+        self.assertEqual(c._down_until, 0.0)
+
+    def test_rejected_credentials_are_an_outage(self):
+        url, state = self._error_stub()
+        state["scan_code"] = 401
+        state["probe_codes"] = [401, 401]
+        self.assertEqual(a.F5Client(url, "t", "p", probe_gap=0.01).scan("x", "request", {}).outcome, "error")
 
     def test_f5client_unreachable_is_error(self):
         v = a.F5Client("http://127.0.0.1:1", "t", "p", timeout=0.5).scan("x", "request", {})
@@ -465,7 +506,7 @@ class RateLimitTests(unittest.TestCase):
         url, state = self.serve([429] * 20)
         c = a.F5Client(url, "t", "p", retry_backoff=0.01, breaker=30)
         self.assertEqual(c.scan("x", "request", {}).outcome, "unscanned")
-        self.assertEqual(state["hits"], 4)
+        self.assertEqual(state["hits"], 5)  # 4 scan attempts, then one probe (also rate limited: F5 is up)
         self.assertEqual(c._down_until, 0.0)  # rate limiting must not open the breaker
 
     def test_rate_limiter_spaces_calls(self):

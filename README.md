@@ -140,12 +140,14 @@ Behaviour worth knowing:
   local service does not answer, the request is rejected. The services reject any text F5
   could not scan (timeout, rate limit, error, too large) with HTTP 403
   `Blocked by F5 AI Guardrails: content could not be scanned`, whatever `F5_FAIL_MODE` says.
-- **`F5_FAIL_MODE` covers one case only: F5 itself being down.** A failed scan is followed
-  by a small probe scan. If the probe is answered, F5 is up and the text is rejected. If
-  the probe fails too (or the connection is refused, or F5 answers 401, 403, 502, 503 or
-  504), F5 is treated as down, traffic follows `F5_FAIL_MODE` and F5 is skipped for 10 s.
+- **`F5_FAIL_MODE` covers one case only: F5 itself being down.** No failed scan is taken as
+  an outage on its own, whatever the error (timeout, refused connection, any HTTP status).
+  The service sends a fixed, tiny probe scan. If F5 answers it, F5 is up and the text is
+  rejected. Only if two probes a second apart both fail is F5 treated as down; traffic then
+  follows `F5_FAIL_MODE` and F5 is skipped for 10 s. For production, set `closed`.
 - **Long texts are scanned in pieces** of `F5_CHUNK_CHARS`, with each boundary scanned again
-  with 200 characters either side so a keyword or pattern cut by the split is still caught.
+  with 2,000 characters either side so a keyword, pattern or injected instruction cut by the
+  split is still seen whole.
   Redactions are put back in place in the full text.
 - **Size and rate limits.** F5 took about 1 s per 40,000 characters and allowed about 10
   scans a second in testing. Each service paces itself to `F5_RATE_PER_SEC` and retries a

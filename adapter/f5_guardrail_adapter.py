@@ -25,7 +25,7 @@ SCAN_THREADS = 32
 # F5 scan time grows with size (measured: about 1 s per 40,000 characters) and the tenant
 # allows roughly 10 scans a second, so pieces are large and calls are paced.
 CHUNK_CHARS = 40000    # largest piece sent to F5 in one scan
-CHUNK_OVERLAP = 200    # each boundary is also scanned with this much text either side
+CHUNK_OVERLAP = 2000   # each boundary is also scanned with this much text either side
 MAX_SCANS = 40         # most F5 scans one webhook call may trigger; beyond this it is rejected
 UNSCANNED_MESSAGE = "Blocked by F5 AI Guardrails: content could not be scanned"
 
@@ -135,16 +135,17 @@ class F5Client:
     applies its fail mode) or this one text not being scannable while F5 is up (outcome
     `unscanned`, which callers always reject). The distinction matters: if a text that
     cannot be scanned were treated as an outage, padding a prompt until the scan times
-    out would be a way around the guardrail.
+    out would be a way around the guardrail. So no failure of a scan is taken as an
+    outage on its own word: F5 must also fail a separate, fixed probe.
     """
-
-    DOWN_STATUS = (401, 403, 502, 503, 504)  # credentials or F5's front door, not the input
 
     RETRIES_429 = 3
 
-    def __init__(self, base_url, token, project, timeout=5.0, breaker=10.0, rate_per_sec=0, retry_backoff=0.5):
+    def __init__(self, base_url, token, project, timeout=5.0, breaker=10.0, rate_per_sec=0, retry_backoff=0.5,
+                 probe_gap=1.0):
         self.limiter = RateLimiter(rate_per_sec) if rate_per_sec else None
         self.retry_backoff = retry_backoff
+        self.probe_gap = probe_gap
         self.url = base_url.rstrip("/") + "/backend/v1/scans"
         self.token = token
         self.project = project
@@ -161,35 +162,35 @@ class F5Client:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.load(resp)
 
+    def _probe_once(self):
+        body = {"input": "ping", "flagOnly": True}
+        if self.project:
+            body["project"] = self.project
+        try:
+            self._post(body, min(self.timeout, 2.0))
+            return True
+        except urllib.error.HTTPError as e:
+            return e.code == 429  # rate limited means F5 is there and busy, not down
+        except Exception:
+            return False
+
     def _f5_answers(self):
-        """Tiny probe scan, result reused for 5 s: does F5 answer at all right now?"""
+        """Does F5 answer a fixed, tiny scan right now? Result reused for 5 s.
+
+        The probe does not depend on what the caller sent, so its failure says something
+        about F5 and not about one input. F5 is only declared down when two probes in a
+        row fail, a moment apart.
+        """
         with self._probe_lock:
             at, up = self._probe
             if time.monotonic() - at < 5:
                 return up
-            body = {"input": "ping", "flagOnly": True}
-            if self.project:
-                body["project"] = self.project
-            try:
-                self._post(body, min(self.timeout, 2.0))
-                up = True
-            except urllib.error.HTTPError as e:
-                up = e.code not in self.DOWN_STATUS
-            except Exception:
-                up = False
+            up = self._probe_once()
+            if not up:
+                time.sleep(self.probe_gap)
+                up = self._probe_once()
             self._probe = (time.monotonic(), up)
             return up
-
-    def _is_down(self, e):
-        if isinstance(e, urllib.error.HTTPError):
-            return e.code in self.DOWN_STATUS
-        timed_out = isinstance(e, TimeoutError) or (
-            isinstance(e, urllib.error.URLError) and isinstance(e.reason, TimeoutError))
-        if timed_out:
-            return not self._f5_answers()  # slow text, or F5 not answering anyone?
-        if isinstance(e, (urllib.error.URLError, OSError)):
-            return True  # refused, reset, DNS
-        return False  # malformed or unexpected answer for this text
 
     def scan(self, text, direction, metadata):
         if time.monotonic() < self._down_until:
@@ -233,7 +234,9 @@ class F5Client:
                 raise ValueError("F5 outcome is redacted but redactedInput is unchanged")
             return Verdict(path=(), outcome=outcome, redacted=redacted, scan_id=data.get("id"), scanners=hit)
         except Exception as e:
-            down = self._is_down(e)
+            # Whatever went wrong (timeout, refused connection, any HTTP status, a bad
+            # answer), it only counts as an F5 outage if F5 also fails the probe.
+            down = not self._f5_answers()
             if down:
                 self._down_until = time.monotonic() + self.breaker
             log({"event": "f5_error", "f5_down": down, "input_chars": len(text),
