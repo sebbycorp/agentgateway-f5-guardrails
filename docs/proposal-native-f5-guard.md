@@ -200,8 +200,8 @@ because a tool result is input to the model and is where injected instructions a
 - [Integration guide](guide-f5-ai-guardrails.md) and a
   [write-up with screenshots and a recorded demo](why-agentgateway-with-f5.md).
 
-It is a tested lab integration, not a production deployment: single host, no redundancy, no
-load testing, and the gateway's own endpoints are unauthenticated.
+Together they are an art-of-the-possible demonstration: a working, tested integration that
+shows what agentgateway and F5 AI Guardrails can do together today.
 
 ## The ask
 

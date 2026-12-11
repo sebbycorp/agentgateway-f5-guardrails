@@ -1,7 +1,8 @@
 # agentgateway + F5 AI Guardrails
 
-Every LLM prompt and completion, and every MCP tool call, that passes through the standalone
-Solo Enterprise agentgateway is scanned by F5 AI Guardrails (formerly CalypsoAI). F5 decides; the gateway
+An art-of-the-possible demonstration: every LLM prompt and completion, and every MCP tool
+call, that passes through the standalone Solo Enterprise agentgateway is scanned by F5 AI
+Guardrails (formerly CalypsoAI). F5 decides; the gateway
 enforces: block, redact or pass. Verdicts are logged on both sides and joined by trace id.
 
 ```
