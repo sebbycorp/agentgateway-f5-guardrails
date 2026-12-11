@@ -29,8 +29,9 @@ only. The gateway covers all of them with one policy block.
 **F5 AI Guardrails brings the policy.**
 - Scanners managed in one place: keyword, regex and GenAI scanners, each set to block, redact
   or audit.
-- A security team can change policy in the F5 console and it takes effect on the next request.
-  No gateway change, no redeploy.
+- A security team can change policy in the F5 console with no gateway change and no redeploy.
+  It applies to new text immediately, and to text the adapter already cleared within about
+  ten minutes (the adapter's cache time, configurable).
 - A central record of every scan with its outcome.
 
 **agentgateway brings the enforcement and the context.**
@@ -57,6 +58,7 @@ client ──> agentgateway ─────────────────�
                │  guardrails webhook (request and response)
                ▼
         f5-guardrail-adapter  (about 350 lines of Python, standard library only)
+        f5-mcp-guardrail      (MCP tool calls, same idea over gRPC)
                │  POST /backend/v1/scans
                ▼
         F5 AI Guardrails  (project "agentgateway", four starter scanners)
@@ -129,8 +131,7 @@ the time it adds is measured on every call.
 ### In F5
 
 The F5 project that the gateway scans against. Security owns this screen: each guardrail's
-direction and mode can be changed here and takes effect on the next request, with no gateway
-change.
+direction and mode can be changed here with no gateway change.
 
 ![F5 project guardrails](media/f5-project.png)
 
@@ -156,12 +157,37 @@ change on the gateway side.
 
 The user email in these screenshots was replaced with a placeholder before capture.
 
+### MCP tool calls
+
+The same F5 project also guards MCP. The gateway's `mcpGuardrails` policy sends every
+`tools/call` on its `/mcp` endpoint to a second small service, which scans the tool arguments
+before the call leaves and the tool result before it comes back. Tested against the
+`solo-search` documentation MCP server (search.solo.io):
+
+| Case | Result |
+|---|---|
+| Normal search | passes, result returned |
+| Banned keyword in the tool arguments | call never reaches the MCP server; client gets a tool error naming the guardrail |
+| SSN in the tool arguments | masked before the call is sent upstream |
+| Docs page containing an example SSN | masked in the tool result before the client sees it |
+| Tool result containing a blocked phrase | result withheld, client gets an error naming the guardrail |
+| Processor stopped (fail open) | tool calls still work |
+
+The last two matter most for agents. A tool result is text that goes straight into the
+model's context, so it is where instructions planted in a web page or document arrive. Here
+it is checked by the same policy as a user prompt, with the MCP server and tool name recorded
+in F5.
+
+One thing this surfaced: searches *about* prompt injection (for example "prompt guard
+jailbreak examples") were blocked by the untuned GenAI prompt-injection guardrail. That is a
+false positive, and a good example of why the audit-first rollout matters.
+
 ### Test results
 
 | Check | Result |
 |---|---|
-| End-to-end smoke test, 6 cases on each of 3 providers | 18 of 18 pass |
-| Adapter unit tests | 29 pass |
+| End-to-end smoke test, 6 cases on each of 3 providers plus 3 MCP cases | 21 of 21 pass |
+| Unit tests | 47 pass |
 | Blocked word in a model's reply (response side) | rejected, HTTP 403 |
 | Streamed responses | scanned |
 | Responses API and Anthropic Messages API | covered |
@@ -215,7 +241,11 @@ The user email in these screenshots was replaced with a placeholder before captu
 - **Scanners are a starter set.** Four demo scanners, untuned, and none of F5's built-in
   packages enabled. The GenAI prompt-injection
   scanner in particular has not been tested for false positives on real traffic.
-- **Not covered.** MCP tool traffic and image generation are outside this integration today.
+- **MCP coverage is `tools/call` only.** Tool lists, prompts and resources are not scanned,
+  the MCP endpoint still has no authentication, and the response phase carries no trace id.
+- **Policy changes lag for cached text.** Text the adapter already cleared is not rescanned
+  for up to ten minutes, so a new guardrail does not apply to it straight away.
+- **Not covered.** Image generation is outside this integration today.
 
 ## Three ways to place the guardrail, compared
 

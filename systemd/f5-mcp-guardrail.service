@@ -1,0 +1,23 @@
+[Unit]
+Description=F5 AI Guardrails processor for agentgateway MCP guardrails (ExtMcp gRPC)
+After=network-online.target
+Wants=network-online.target
+Before=agentgateway.service
+
+[Service]
+Type=simple
+User=agentgateway
+Group=agentgateway
+# F5 tenant URL, API token and project id live in this file, not in the unit or in git.
+EnvironmentFile=/etc/agentgateway/f5-guardrail-adapter.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/f5-guardrail-adapter/f5_mcp_guardrail.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
