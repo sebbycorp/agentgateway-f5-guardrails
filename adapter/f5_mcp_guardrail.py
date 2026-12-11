@@ -125,21 +125,23 @@ def _leaves(obj, path):
             yield from _leaves(v, path + (i,))
 
 
+# Result keys whose string values are identifiers or binary payloads, not prose.
+SKIP_RESULT_KEYS = {"uri", "mimeType", "type", "name", "blob", "data", "_meta"}
+
+
 def collect_texts(phase, body):
-    """(path, text) pairs: tool arguments on requests; text content and structured
-    content on responses. Names, ids and binary content are left alone."""
+    """(path, text) pairs to scan.
+
+    Requests: every string under the tool `arguments`.
+    Responses: every string anywhere in the result except identifier and binary keys,
+    so embedded resources and content shapes this code has never seen are covered too.
+    """
     if not isinstance(body, dict):
         return []
     if phase == "request":
         return list(_leaves(body.get("arguments"), ("arguments",)))
-    out = []
-    content = body.get("content")
-    if isinstance(content, list):
-        for i, part in enumerate(content):
-            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
-                out.append((("content", i, "text"), part["text"]))
-    out.extend(_leaves(body.get("structuredContent"), ("structuredContent",)))
-    return out
+    return [(path, text) for path, text in _leaves(body, ())
+            if not any(key in SKIP_RESULT_KEYS for key in path if isinstance(key, str))]
 
 
 def _replace(body, redactions):

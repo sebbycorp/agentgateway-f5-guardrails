@@ -82,6 +82,23 @@ class StringsTests(unittest.TestCase):
                   "structuredContent": {"title": "T"}}
         self.assertEqual([t for _, t in m.collect_texts("response", result)], ["doc body", "T"])
 
+    def test_response_scans_embedded_resources_and_unknown_shapes(self):
+        result = {"content": [
+            {"type": "resource", "resource": {"uri": "file:///a.md", "mimeType": "text/markdown", "text": "embedded doc"}},
+            {"type": "resource_link", "uri": "https://x/y", "name": "y", "description": "link description"},
+            {"type": "image", "data": "QUJD", "mimeType": "image/png"},
+            {"type": "future_kind", "payload": {"note": "new shape text"}},
+        ], "_meta": {"trace": "ignored"}}
+        texts = [t for _, t in m.collect_texts("response", result)]
+        self.assertEqual(texts, ["embedded doc", "link description", "new shape text"])
+
+    def test_embedded_resource_text_is_blocked_and_redacted(self):
+        result = {"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "ssn 123-45-6789"}}]}
+        out, _ = m.check("response", mcp_response("tools/call", result), Fake(redact={"123-45-6789": "***"}), ClearedCache(), "open")
+        self.assertEqual(out, m.encode_mutated({"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "ssn ***"}}]}))
+        out, _ = m.check("response", mcp_response("tools/call", result), Fake({"ssn": "blocked"}), ClearedCache(), "open")
+        self.assertEqual(out, m.encode_error("Blocked by F5 AI Guardrails: kw (scan s1)"))
+
     def test_non_dict_bodies_yield_nothing(self):
         self.assertEqual(m.collect_texts("request", None), [])
         self.assertEqual(m.collect_texts("response", ["x"]), [])
