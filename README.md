@@ -24,8 +24,10 @@ The adapter exists because the gateway's webhook payloads and the F5 scan API ha
 shapes. Using the webhook (rather than routing traffic through F5's inline proxy) covers every
 model on the gateway, including Bedrock and the self-hosted Qwen.
 
-For the reasoning, screenshots, a recorded demo and the pros and cons, see
-[Why agentgateway matters with F5 AI Guardrails](docs/why-agentgateway-with-f5.md).
+- [Integration guide](docs/guide-f5-ai-guardrails.md): step-by-step setup and verification.
+- [Why agentgateway matters with F5 AI Guardrails](docs/why-agentgateway-with-f5.md): the
+  reasoning, screenshots, a recorded demo, pros and cons.
+- [Proposal: a native F5 guard in agentgateway](docs/proposal-native-f5-guard.md).
 
 ![Recorded demo](docs/media/demo.gif)
 
