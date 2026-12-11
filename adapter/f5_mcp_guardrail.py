@@ -16,7 +16,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from f5_guardrail_adapter import ClearedCache, F5Client, log, scan_all, trace_id_from
+from f5_guardrail_adapter import (UNSCANNED_MESSAGE, ClearedCache, apply_limits_from_env, client_from_env, log,
+                                  scan_all, trace_id_from)
 
 SERVICE = "agentgateway.dev.ext_mcp.ExtMcp"
 PERMISSION_DENIED = 1
@@ -125,23 +126,26 @@ def _leaves(obj, path):
             yield from _leaves(v, path + (i,))
 
 
-# Result keys whose string values are identifiers or binary payloads, not prose.
-SKIP_RESULT_KEYS = {"uri", "mimeType", "type", "name", "blob", "data", "_meta"}
+# Result fields that hold an identifier or a binary payload rather than prose. A string
+# is skipped only when it sits directly under one of these keys; text nested deeper
+# (for example an object stored under "data") is still scanned.
+SKIP_RESULT_KEYS = {"uri", "mimeType", "type", "name", "blob", "data"}
 
 
 def collect_texts(phase, body):
     """(path, text) pairs to scan.
 
     Requests: every string under the tool `arguments`.
-    Responses: every string anywhere in the result except identifier and binary keys,
-    so embedded resources and content shapes this code has never seen are covered too.
+    Responses: every string in the result, including embedded resources, `_meta` and
+    content shapes this code has never seen. Only identifier and binary fields of the
+    content items are skipped; `structuredContent` is scanned in full.
     """
     if not isinstance(body, dict):
         return []
     if phase == "request":
         return list(_leaves(body.get("arguments"), ("arguments",)))
     return [(path, text) for path, text in _leaves(body, ())
-            if not any(key in SKIP_RESULT_KEYS for key in path if isinstance(key, str))]
+            if path[0] == "structuredContent" or path[-1] not in SKIP_RESULT_KEYS]
 
 
 def _replace(body, redactions):
@@ -175,11 +179,11 @@ def check(phase, buf, client, cache, fail_mode, deadline=None):
             meta["trace_id"] = trace_id
         # Tool arguments and tool results are both scanned with request-side guardrails:
         # a tool result is input to the model, which is where injected instructions land.
-        verdicts, hits = scan_all(texts, "request", client, cache, meta, deadline)
+        verdicts, stats = scan_all(texts, "request", client, cache, meta, deadline)
     except Exception as e:
-        closed = fail_mode == "closed"
-        record.update(outcome="error_closed" if closed else "error_open", error="%s: %s" % (type(e).__name__, e))
-        return (encode_error(UNAVAILABLE_REASON) if closed else encode_pass()), record
+        # Could not read or scan the message and F5 is not known to be down: deny.
+        record.update(outcome="reject_unscanned", error="%s: %s" % (type(e).__name__, e))
+        return encode_error(UNSCANNED_MESSAGE), record
 
     scanners = []
     for v in verdicts:
@@ -197,6 +201,8 @@ def check(phase, buf, client, cache, fail_mode, deadline=None):
                     names.append(n)
         out = encode_error("Blocked by F5 AI Guardrails: %s (scan %s)" % (", ".join(names) or "policy", blocked[0].scan_id))
         outcome = "reject"
+    elif any(v.outcome == "unscanned" for v in verdicts):
+        out, outcome = encode_error(UNSCANNED_MESSAGE), "reject_unscanned"
     elif errors and fail_mode == "closed":
         out, outcome = encode_error(UNAVAILABLE_REASON), "error_closed"
     elif redactions:
@@ -205,7 +211,7 @@ def check(phase, buf, client, cache, fail_mode, deadline=None):
     else:
         out, outcome = encode_pass(), ("error_open" if errors else "pass")
     record.update(outcome=outcome, scan_ids=[v.scan_id for v in verdicts if v.scan_id], scanners=scanners,
-                  texts=len(texts), cache_hits=hits, latency_ms=round((time.monotonic() - start) * 1000))
+                  texts=len(texts), cache_hits=stats["cache_hits"], scans=stats["scans"], latency_ms=round((time.monotonic() - start) * 1000))
     return out, record
 
 
@@ -237,11 +243,10 @@ def main():
     if fail_mode not in ("open", "closed"):
         sys.exit("F5_FAIL_MODE must be open or closed")
     bind = os.environ.get("F5_MCP_BIND", "127.0.0.1:8788")
-    timeout = float(os.environ.get("F5_TIMEOUT", "5"))
-    client = F5Client(os.environ["F5_AISEC_URL"], os.environ["F5_AISEC_TOKEN"],
-                      os.environ.get("F5_AISEC_PROJECT") or None, timeout=timeout)
+    apply_limits_from_env()
+    client = client_from_env()
     server = serve(bind, client, ClearedCache(ttl=float(os.environ.get("F5_CACHE_TTL", "600"))),
-                   fail_mode, deadline=timeout + 1)
+                   fail_mode, deadline=float(os.environ.get("F5_DEADLINE", "9")))
     log({"event": "start", "kind": "mcp", "bind": bind, "fail_mode": fail_mode,
          "project": os.environ.get("F5_AISEC_PROJECT") or None})
     server.wait_for_termination()

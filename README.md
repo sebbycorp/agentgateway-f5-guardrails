@@ -68,13 +68,13 @@ llm:
       - webhook:
           target:
             host: 127.0.0.1:8787
-          failureMode: failOpen
+          failureMode: failClosed
           action: reject        # audit = record the verdict, never block
       response:
       - webhook:
           target:
             host: 127.0.0.1:8787
-          failureMode: failOpen
+          failureMode: failClosed
           action: reject
 ```
 
@@ -87,7 +87,7 @@ mcp:
       processors:
       - kind: remote
         host: 127.0.0.1:8788
-        failureMode: failOpen
+        failureMode: failClosed
         methods:
           tools/call: full      # request and response phases
 ```
@@ -112,9 +112,13 @@ scripts/smoke-test.sh
 | `F5_AISEC_URL` | required | Tenant base URL |
 | `F5_AISEC_TOKEN` | required | API token, format `id/secret` |
 | `F5_AISEC_PROJECT` | none | Project whose scanner config is applied. Empty uses the Global project. |
-| `F5_FAIL_MODE` | `open` | `open` passes traffic when F5 is unreachable; `closed` rejects with 503 |
+| `F5_FAIL_MODE` | `open` | What to do when F5 itself is down: `open` passes traffic, `closed` rejects with 503. Text that could not be scanned while F5 is up is always rejected. |
 | `F5_TIMEOUT` | `5` | Seconds allowed for each F5 scan call |
 | `F5_ADAPTER_BIND` | `127.0.0.1:8787` | Listen address |
+| `F5_CHUNK_CHARS` | `40000` | Long texts are scanned in pieces of this size |
+| `F5_MAX_SCANS` | `40` | Most F5 scans one request may trigger; larger requests are rejected |
+| `F5_RATE_PER_SEC` | `5` | F5 scans per second from each service |
+| `F5_DEADLINE` | `9` | Total seconds one check may take |
 | `F5_MCP_BIND` | `127.0.0.1:8788` | Listen address of the MCP processor |
 | `F5_CACHE_TTL` | `600` | Seconds a cleared text is remembered. `0` disables the cache. |
 | `F5_LOG_PAYLOADS` | `0` | `1` logs full webhook bodies, prompts included. Debugging only. |
@@ -132,18 +136,23 @@ Behaviour worth knowing:
   use F5's request-side guardrails, because a tool result is input to the model. A blocked
   call comes back as a tool result with `isError: true`, or as a JSON-RPC error when the
   result is blocked.
-- Both the gateway (`failureMode: failOpen`) and the adapter (`F5_FAIL_MODE=open`) fail open.
-  To fail closed, change both.
-- A scan adds roughly 150 to 400 ms per new text.
-- One webhook call never waits longer than `F5_TIMEOUT` plus one second in total. When F5 is
-  unreachable or returns a server error, the adapter skips F5 for 10 seconds (answering per
-  `F5_FAIL_MODE`) instead of making every request wait out the timeout. A slow scan of one
-  text does not trigger this.
-- Known gap: a very large text (about 100 KB took F5 9 seconds in testing) can exceed
-  `F5_TIMEOUT`. With `F5_FAIL_MODE=open` it is then passed unscanned and logged as
-  `error_open`. Use `closed`, or raise `F5_TIMEOUT`, where that matters.
-- Re-running `scripts/f5-setup.py` only adds missing starter scanners. It does not reset modes
-  changed in the F5 console.
+- **Nothing passes unscanned while F5 is up.** The gateway guards are `failClosed`: if a
+  local service does not answer, the request is rejected. The services reject any text F5
+  could not scan (timeout, rate limit, error, too large) with HTTP 403
+  `Blocked by F5 AI Guardrails: content could not be scanned`, whatever `F5_FAIL_MODE` says.
+- **`F5_FAIL_MODE` covers one case only: F5 itself being down.** A failed scan is followed
+  by a small probe scan. If the probe is answered, F5 is up and the text is rejected. If
+  the probe fails too (or the connection is refused, or F5 answers 401, 403, 502, 503 or
+  504), F5 is treated as down, traffic follows `F5_FAIL_MODE` and F5 is skipped for 10 s.
+- **Long texts are scanned in pieces** of `F5_CHUNK_CHARS`, with each boundary scanned again
+  with 200 characters either side so a keyword or pattern cut by the split is still caught.
+  Redactions are put back in place in the full text.
+- **Size and rate limits.** F5 took about 1 s per 40,000 characters and allowed about 10
+  scans a second in testing. Each service paces itself to `F5_RATE_PER_SEC` and retries a
+  429 three times. A request needing more than `F5_MAX_SCANS` scans (about 800,000
+  characters of new text at the defaults) is rejected. Measured through the gateway: 100 KB
+  adds about 1.5 s, 400 KB about 4 s.
+- A scan adds roughly 150 to 400 ms per new short text.
 
 ## Scanners
 
@@ -184,5 +193,6 @@ journalctl -u f5-guardrail-adapter -f -o cat
 ```
 
 To switch enforcement off without removing the integration, set `action: audit` on both
-guards in the gateway config and redeploy. A copy of the gateway config from before this
+guards in the gateway config and redeploy. Because the guards fail closed, the two services
+must be running for LLM and MCP traffic to flow; both restart automatically on failure. A copy of the gateway config from before this
 integration is at `/root/config.before-f5.yaml` on the host.

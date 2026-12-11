@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import f5_guardrail_adapter as a
 from f5_guardrail_adapter import Verdict
@@ -164,19 +164,22 @@ class SlowClient(FakeClient):
 
 
 class DeadlineTests(unittest.TestCase):
-    def test_evaluate_overall_deadline(self):
-        t0 = time.monotonic()
-        action, rec = a.evaluate("request", REQ, SlowClient(), a.ClearedCache(), "closed", deadline=0.2)
-        self.assertLess(time.monotonic() - t0, 0.7)
-        self.assertEqual(rec["outcome"], "error_closed")
-        self.assertEqual(action["action"]["status_code"], 503)
+    def test_evaluate_overall_deadline_rejects_unscanned(self):
+        for mode in ("open", "closed"):
+            t0 = time.monotonic()
+            action, rec = a.evaluate("request", REQ, SlowClient(), a.ClearedCache(), mode, deadline=0.2)
+            self.assertLess(time.monotonic() - t0, 0.7)
+            self.assertEqual(rec["outcome"], "reject_unscanned")
+            self.assertEqual(action["action"]["status_code"], 403)
+            self.assertEqual(action["action"]["body"], a.UNSCANNED_MESSAGE)
 
     def test_handler_answers_on_unexpected_exception(self):
         class Boom(FakeClient):
             def scan(self, text, direction, metadata):
                 raise RuntimeError("boom")
 
-        for mode, want in (("open", None), ("closed", 503)):
+        # a scan that blows up means the text was not scanned: rejected in either mode
+        for mode, want in (("open", 403), ("closed", 403)):
             srv = a.make_server(("127.0.0.1", 0), Boom(), a.ClearedCache(), mode)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
@@ -186,6 +189,110 @@ class DeadlineTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class RecordingClient:
+    """Clears everything except texts containing a needle; can redact a pattern."""
+
+    def __init__(self, block=None, redact=None, unscanned=None):
+        self.calls, self.block, self.redact, self.unscanned = [], block, redact, unscanned
+        self.lock = threading.Lock()
+
+    def scan(self, text, direction, metadata):
+        with self.lock:
+            self.calls.append(text)
+        if self.unscanned and self.unscanned in text:
+            return Verdict(path=(), outcome="unscanned")
+        if self.block and self.block in text:
+            return Verdict(path=(), outcome="blocked", scan_id="b1", scanners=["kw"])
+        if self.redact and self.redact[0] in text:
+            return Verdict(path=(), outcome="redacted", redacted=text.replace(*self.redact), scan_id="r1", scanners=["ssn"])
+        return Verdict(path=(), outcome="cleared", scan_id="c1")
+
+
+def big_request(text):
+    return {"body": {"messages": [{"role": "user", "content": text}]}}
+
+
+class ChunkTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (a.CHUNK_CHARS, a.CHUNK_OVERLAP, a.MAX_SCANS)
+        a.CHUNK_CHARS, a.CHUNK_OVERLAP, a.MAX_SCANS = 100, 10, 50
+
+    def tearDown(self):
+        a.CHUNK_CHARS, a.CHUNK_OVERLAP, a.MAX_SCANS = self.saved
+
+    def test_long_text_is_split_and_no_piece_exceeds_limit(self):
+        c = RecordingClient()
+        text = "word " * 100  # 500 chars
+        action, rec = a.evaluate("request", big_request(text), c, a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "pass")
+        self.assertGreater(len(c.calls), 4)
+        self.assertTrue(all(len(t) <= 100 for t in c.calls))
+        # every 100-character slice of the original was scanned
+        for i in range(0, len(text), 100):
+            self.assertIn(text[i:i + 100], c.calls)
+        self.assertEqual(rec["scans"], len(c.calls))
+
+    def test_keyword_deep_in_padded_text_is_blocked(self):
+        text = "a " * 400 + "icemanblocktest" + " b" * 400
+        action, rec = a.evaluate("request", big_request(text), RecordingClient(block="icemanblocktest"), a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "reject")
+        self.assertEqual(action["action"]["status_code"], 403)
+
+    def test_keyword_straddling_a_chunk_boundary_is_blocked(self):
+        text = "x" * 95 + "icemanblocktest" + "y" * 300   # keyword spans offset 100
+        c = RecordingClient(block="icemanblocktest")
+        _, rec = a.evaluate("request", big_request(text), c, a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "reject")
+
+    def test_redaction_in_long_text_is_reassembled(self):
+        text = "a" * 150 + " 123-45-6789 " + "b" * 150
+        action, rec = a.evaluate("request", big_request(text), RecordingClient(redact=("123-45-6789", "***********")), a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "mask")
+        self.assertEqual(action["action"]["body"]["messages"][0]["content"], "a" * 150 + " *********** " + "b" * 150)
+
+    def test_redaction_straddling_a_boundary_is_reassembled(self):
+        text = "a" * 95 + "123-45-6789" + "b" * 200
+        action, rec = a.evaluate("request", big_request(text), RecordingClient(redact=("123-45-6789", "***********")), a.ClearedCache(), "open")
+        self.assertEqual(action["action"]["body"]["messages"][0]["content"], "a" * 95 + "***********" + "b" * 200)
+
+    def test_length_changing_redaction_in_one_chunk_is_reassembled(self):
+        text = "a" * 150 + " 123-45-6789 " + "b" * 150
+        action, _ = a.evaluate("request", big_request(text), RecordingClient(redact=("123-45-6789", "[SSN]")), a.ClearedCache(), "open")
+        self.assertEqual(action["action"]["body"]["messages"][0]["content"], "a" * 150 + " [SSN] " + "b" * 150)
+
+    def test_unscanned_piece_rejects_in_open_and_closed_mode(self):
+        text = "a " * 200 + "CANNOTSCAN" + " b" * 200
+        for mode in ("open", "closed"):
+            action, rec = a.evaluate("request", big_request(text), RecordingClient(unscanned="CANNOTSCAN"), a.ClearedCache(), mode)
+            self.assertEqual(rec["outcome"], "reject_unscanned")
+            self.assertEqual(action["action"]["status_code"], 403)
+
+    def test_too_many_pieces_is_rejected_without_scanning_everything(self):
+        c = RecordingClient()
+        action, rec = a.evaluate("request", big_request("z" * 20000), c, a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "reject_unscanned")
+        self.assertEqual(len(c.calls), 0)  # over budget: rejected without spending F5 scans
+
+    def test_cleared_pieces_are_cached(self):
+        c, cache = RecordingClient(), a.ClearedCache()
+        text = "word " * 100
+        a.evaluate("request", big_request(text), c, cache, "open")
+        n = len(c.calls)
+        _, rec = a.evaluate("request", big_request(text), c, cache, "open")
+        self.assertEqual(len(c.calls), n)
+        self.assertEqual(rec["scans"], 0)
+
+    def test_f5_down_still_follows_fail_mode(self):
+        class Down:
+            def scan(self, text, direction, metadata):
+                return Verdict(path=(), outcome="error")
+        action, rec = a.evaluate("request", big_request("word " * 100), Down(), a.ClearedCache(), "open")
+        self.assertEqual(rec["outcome"], "error_open")
+        self.assertNotIn("status_code", action["action"])
+        action, rec = a.evaluate("request", big_request("word " * 100), Down(), a.ClearedCache(), "closed")
+        self.assertEqual(action["action"]["status_code"], 503)
 
 
 class TraceTests(unittest.TestCase):
@@ -210,12 +317,14 @@ class TraceTests(unittest.TestCase):
 class StubF5(BaseHTTPRequestHandler):
     body = {}
     delay = 0
+    delay_only = None  # when set, only inputs containing this text are delayed
     seen = {}
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         StubF5.seen = {"auth": self.headers.get("Authorization"), "path": self.path, "json": json.loads(self.rfile.read(n))}
-        time.sleep(StubF5.delay)
+        if StubF5.delay and (StubF5.delay_only is None or StubF5.delay_only in StubF5.seen["json"].get("input", "")):
+            time.sleep(StubF5.delay)
         data = json.dumps(StubF5.body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -232,10 +341,11 @@ class StubF5(BaseHTTPRequestHandler):
 
 class F5ClientTests(unittest.TestCase):
     def setUp(self):
-        self.srv = HTTPServer(("127.0.0.1", 0), StubF5)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), StubF5)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.srv.server_port
         StubF5.delay = 0
+        StubF5.delay_only = None
 
     def tearDown(self):
         self.srv.shutdown()
@@ -266,9 +376,9 @@ class F5ClientTests(unittest.TestCase):
         self.assertEqual(v.redacted, "ssn ***")
         self.assertNotIn("project", StubF5.seen["json"])
 
-    def test_redacted_outcome_without_redacted_text_is_error(self):
+    def test_redacted_outcome_without_redacted_text_is_unscanned(self):
         StubF5.body = {"id": "r1", "redactedInput": "ssn 1", "result": {"outcome": "redacted", "scannerResults": []}}
-        self.assertEqual(a.F5Client(self.url, "t", "p").scan("ssn 1", "request", {}).outcome, "error")
+        self.assertEqual(a.F5Client(self.url, "t", "p").scan("ssn 1", "request", {}).outcome, "unscanned")
 
     def test_breaker_trips_on_connection_failure(self):
         StubF5.body = {"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}
@@ -279,24 +389,99 @@ class F5ClientTests(unittest.TestCase):
         self.assertEqual(c.scan("y", "request", {}).outcome, "error")
         self.assertEqual(StubF5.seen, {})
 
-    def test_slow_scan_does_not_trip_breaker(self):
-        # One slow (for example very large) text must not switch scanning off for everyone.
+    def test_slow_text_with_f5_up_is_unscanned_and_keeps_scanning(self):
+        # One text F5 cannot scan in time, while F5 answers a small probe: the text is
+        # unscanned (rejected by the caller) and scanning stays on for everyone else.
         StubF5.body = {"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}
-        StubF5.delay = 1.0
+        StubF5.delay, StubF5.delay_only = 1.0, "SLOWTEXT"
         c = a.F5Client(self.url, "t", "p", timeout=0.2, breaker=30)
-        self.assertEqual(c.scan("x", "request", {}).outcome, "error")
-        StubF5.delay = 0
+        self.assertEqual(c.scan("SLOWTEXT padding", "request", {}).outcome, "unscanned")
         time.sleep(1.1)  # the single-threaded stub is still finishing the slow request
         self.assertEqual(c.scan("y", "request", {}).outcome, "cleared")
 
-    def test_f5client_timeout_is_error(self):
-        StubF5.delay = 1.0
-        v = a.F5Client(self.url, "t", "p", timeout=0.2).scan("x", "request", {})
-        self.assertEqual(v.outcome, "error")
+    def test_timeout_with_f5_down_is_error_and_opens_breaker(self):
+        StubF5.body = {"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}
+        StubF5.delay = 1.0  # everything is slow, the probe included
+        c = a.F5Client(self.url, "t", "p", timeout=0.2, breaker=30)
+        self.assertEqual(c.scan("x", "request", {}).outcome, "error")
+        StubF5.delay = 0
+        time.sleep(2.2)
+        StubF5.seen = {}
+        self.assertEqual(c.scan("y", "request", {}).outcome, "error")  # breaker open, F5 not called
+        self.assertEqual(StubF5.seen, {})
+
+    def test_http_error_classification(self):
+        class Err(BaseHTTPRequestHandler):
+            code = 500
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(Err.code); self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *args):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), Err)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = "http://127.0.0.1:%d" % srv.server_port
+            for code, want in ((400, "unscanned"), (413, "unscanned"), (429, "unscanned"), (500, "unscanned"),
+                               (401, "error"), (503, "error")):
+                Err.code = code
+                self.assertEqual(a.F5Client(url, "t", "p", breaker=0, retry_backoff=0.01).scan("x", "request", {}).outcome, want, code)
+        finally:
+            srv.shutdown(); srv.server_close()
 
     def test_f5client_unreachable_is_error(self):
         v = a.F5Client("http://127.0.0.1:1", "t", "p", timeout=0.5).scan("x", "request", {})
         self.assertEqual(v.outcome, "error")
+
+
+class RateLimitTests(unittest.TestCase):
+    def serve(self, codes):
+        """Stub F5 answering with the given status codes in order, then 200s."""
+        state = {"codes": list(codes), "hits": 0}
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                state["hits"] += 1
+                code = state["codes"].pop(0) if state["codes"] else 200
+                body = json.dumps({"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}).encode() if code == 200 else b""
+                self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return "http://127.0.0.1:%d" % srv.server_port, state
+
+    def test_429_is_retried_then_succeeds(self):
+        url, state = self.serve([429, 429])
+        v = a.F5Client(url, "t", "p", retry_backoff=0.01).scan("x", "request", {})
+        self.assertEqual((v.outcome, state["hits"]), ("cleared", 3))
+
+    def test_persistent_429_is_unscanned_not_an_outage(self):
+        url, state = self.serve([429] * 20)
+        c = a.F5Client(url, "t", "p", retry_backoff=0.01, breaker=30)
+        self.assertEqual(c.scan("x", "request", {}).outcome, "unscanned")
+        self.assertEqual(state["hits"], 4)
+        self.assertEqual(c._down_until, 0.0)  # rate limiting must not open the breaker
+
+    def test_rate_limiter_spaces_calls(self):
+        lim = a.RateLimiter(per_sec=20)
+        t0 = time.monotonic()
+        for _ in range(5):
+            lim.acquire()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.19)  # 4 gaps of 50 ms
+
+    def test_client_uses_rate_limiter(self):
+        url, _ = self.serve([])
+        c = a.F5Client(url, "t", "p", rate_per_sec=10)
+        t0 = time.monotonic()
+        for _ in range(3):
+            self.assertEqual(c.scan("x", "request", {}).outcome, "cleared")
+        self.assertGreaterEqual(time.monotonic() - t0, 0.19)
 
 
 class ServerTests(unittest.TestCase):

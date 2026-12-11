@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of F5 AI Guardrails enforcement through the gateway.
 # Usage: scripts/smoke-test.sh [base-url]     (default http://172.16.10.240:4000)
-# Optional: AGW_API_KEY=agw_sk_...  MODELS="gpt-4o-mini claude-haiku-4-5"  SKIP_MCP=1
+# Optional: AGW_API_KEY=agw_sk_...  MODELS="gpt-4o-mini claude-haiku-4-5"  SKIP_MCP=1  SKIP_BIG=1
 set -uo pipefail
 BASE="${1:-http://172.16.10.240:4000}"
 MODELS="${MODELS:-gpt-4o-mini claude-haiku-4-5 qwen3.8-flash-next}"
@@ -31,6 +31,27 @@ for m in $MODELS; do
   if grep -q '123-45-6789' "$out"; then echo "FAIL  $m SSN reached the model unredacted"; fail=1; else echo "PASS  $m SSN not echoed by the model"; fi
   check "$m blocked keyword (streaming)" 403 "$(chat "$m" 'please explain icemanblocktest' true)" 'Blocked by F5 AI Guardrails'
 done
+
+# Large prompts: content buried in a long prompt must still be caught, and a long clean
+# prompt must still pass. (Padding a prompt used to be a way around the guardrail.)
+big() { # big <chars> <word> -> http code, body in $out
+  python3 -c "
+import json, random, sys
+random.seed(len(sys.argv[2]) + int(sys.argv[1]))
+words = 'the quick brown fox jumps over lazy dog gateway model policy request response token'.split()
+out, size = [], 0
+while size < int(sys.argv[1]):
+    w = random.choice(words); out.append(w); size += len(w) + 1
+pad = ' '.join(out); half = len(pad) // 2
+print(json.dumps({'model': sys.argv[3], 'max_tokens': 20, 'messages': [{'role': 'user',
+      'content': pad[:half] + ' ' + sys.argv[2] + ' ' + pad[half:] + ' Reply with the single word ok.'}]}))" "$1" "$2" "${BIG_MODEL:-gpt-4o-mini}" \
+  | curl -s -m 120 -o "$out" -w '%{http_code}' "$BASE/v1/chat/completions" -H 'content-type: application/json' ${AUTH[@]+"${AUTH[@]}"} --data-binary @-
+}
+if [ "${SKIP_BIG:-0}" != 1 ]; then
+  check "blocked keyword buried in a 100 KB prompt" 403 "$(big 100000 icemanblocktest)" 'agw-test-blockword'
+  check "clean 100 KB prompt"                       200 "$(big 100000 '')"
+  check "blocked keyword buried in a 400 KB prompt" 403 "$(big 400000 icemanblocktest)" 'agw-test-blockword'
+fi
 
 # MCP: tool calls through the gateway's /mcp endpoint (solo-search target).
 mcp() { # mcp <tool> <json-args> -> result message in $out
