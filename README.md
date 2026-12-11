@@ -127,7 +127,8 @@ Behaviour worth knowing:
 - Because of that cache, a new or changed F5 guardrail does not apply to text that was
   already cleared until `F5_CACHE_TTL` expires (or the services are restarted).
 - MCP: tool arguments (every string under `arguments`) are scanned before the call reaches
-  the MCP server, and text in the tool result is scanned before it reaches the client. Both
+  the MCP server, and every string in the tool result (text content, embedded resources,
+  structured content; not URIs, names or binary data) is scanned before it reaches the client. Both
   use F5's request-side guardrails, because a tool result is input to the model. A blocked
   call comes back as a tool result with `isError: true`, or as a JSON-RPC error when the
   result is blocked.
