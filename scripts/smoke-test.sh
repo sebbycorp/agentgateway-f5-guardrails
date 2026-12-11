@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of F5 AI Guardrails enforcement through the gateway.
 # Usage: scripts/smoke-test.sh [base-url]     (default http://172.16.10.240:4000)
-# Optional: AGW_API_KEY=agw_sk_...  MODELS="gpt-4o-mini claude-haiku-4-5"
+# Optional: AGW_API_KEY=agw_sk_...  MODELS="gpt-4o-mini claude-haiku-4-5"  SKIP_MCP=1
 set -uo pipefail
 BASE="${1:-http://172.16.10.240:4000}"
 MODELS="${MODELS:-gpt-4o-mini claude-haiku-4-5 qwen3.8-flash-next}"
@@ -31,4 +31,26 @@ for m in $MODELS; do
   if grep -q '123-45-6789' "$out"; then echo "FAIL  $m SSN reached the model unredacted"; fail=1; else echo "PASS  $m SSN not echoed by the model"; fi
   check "$m blocked keyword (streaming)" 403 "$(chat "$m" 'please explain icemanblocktest' true)" 'Blocked by F5 AI Guardrails'
 done
+
+# MCP: tool calls through the gateway's /mcp endpoint (solo-search target).
+mcp() { # mcp <tool> <json-args> -> result message in $out
+  local hf sid H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' ${AUTH[@]+"${AUTH[@]}"})
+  hf=$(mktemp)
+  curl -s -m 20 -D "$hf" "${H[@]}" "$BASE/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke-test","version":"0"}}}' >/dev/null
+  sid=$(grep -i '^mcp-session-id' "$hf" | awk '{print $2}' | tr -d '\r'); rm -f "$hf"
+  curl -s -m 10 "${H[@]}" -H "mcp-session-id: $sid" "$BASE/mcp" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
+  curl -s -m 60 "${H[@]}" -H "mcp-session-id: $sid" "$BASE/mcp" \
+    -d "$(jq -cn --arg t "$1" --argjson a "$2" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:$t,arguments:$a}}')" | sed 's/^data: //' | grep '^{' > "$out"
+}
+mcheck() { # mcheck <label> <jq-condition>
+  if jq -e "$2" "$out" >/dev/null 2>&1; then echo "PASS  $1"; else echo "FAIL  $1: $(head -c 200 "$out")"; fail=1; fi
+}
+if [ "${SKIP_MCP:-0}" != 1 ]; then
+  mcp search '{"query":"agentgateway rate limiting","product":"agentgateway-standalone","limit":1}'
+  mcheck "mcp clean tool call returns a result" '.result.content[0].text and (.result.isError != true)'
+  mcp search '{"query":"icemanblocktest","product":"agentgateway-standalone","limit":1}'
+  mcheck "mcp blocked keyword in tool arguments" '.result.isError == true and (.result.content[0].text | contains("Blocked by F5 AI Guardrails"))'
+  mcp search '{"query":"account for ssn 123-45-6789","product":"agentgateway-standalone","limit":1}'
+  mcheck "mcp SSN in tool arguments is redacted, call still succeeds" '.result.content[0].text and (.result.isError != true)'
+fi
 exit $fail

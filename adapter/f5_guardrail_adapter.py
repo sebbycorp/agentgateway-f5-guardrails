@@ -204,18 +204,18 @@ def trace_id_from(traceparent):
     return None
 
 
-def evaluate(direction, payload, client, cache, fail_mode, trace_id=None, deadline=None):
-    start = time.monotonic()
-    texts = extract_texts(direction, payload)
+def scan_all(texts, direction, client, cache, meta, deadline=None):
+    """Scan (path, text) pairs with F5 under one overall deadline.
+
+    Returns (verdicts, cache_hits). Texts F5 already cleared are skipped. Anything
+    unfinished or failed comes back as an `error` verdict.
+    """
     todo, hits = [], 0
     for path, text in texts:
         if cache.get(direction, text):
             hits += 1
         else:
             todo.append((path, text))
-    meta = {"source": "agentgateway"}
-    if trace_id:
-        meta["trace_id"] = trace_id
 
     def one(item):
         path, text = item
@@ -225,8 +225,6 @@ def evaluate(direction, payload, client, cache, fail_mode, trace_id=None, deadli
             cache.put(direction, text)
         return v
 
-    # Scan concurrently under one overall deadline; anything unfinished or
-    # failed counts as an F5 error and is handled per fail_mode.
     futures = [(_pool.submit(one, item), item) for item in todo]
     wait([f for f, _ in futures], timeout=deadline)
     verdicts = []
@@ -236,6 +234,16 @@ def evaluate(direction, payload, client, cache, fail_mode, trace_id=None, deadli
         else:
             f.cancel()
             verdicts.append(Verdict(path=path, outcome="error"))
+    return verdicts, hits
+
+
+def evaluate(direction, payload, client, cache, fail_mode, trace_id=None, deadline=None):
+    start = time.monotonic()
+    texts = extract_texts(direction, payload)
+    meta = {"source": "agentgateway"}
+    if trace_id:
+        meta["trace_id"] = trace_id
+    verdicts, hits = scan_all(texts, direction, client, cache, meta, deadline)
     action = build_action(direction, payload, verdicts)
     errors = any(v.outcome == "error" for v in verdicts)
     if "status_code" in action["action"]:
@@ -355,7 +363,8 @@ def main():
     timeout = float(os.environ.get("F5_TIMEOUT", "5"))
     client = F5Client(os.environ["F5_AISEC_URL"], os.environ["F5_AISEC_TOKEN"],
                       os.environ.get("F5_AISEC_PROJECT") or None, timeout=timeout)
-    srv = make_server((host, int(port)), client, ClearedCache(), fail_mode,
+    srv = make_server((host, int(port)), client,
+                      ClearedCache(ttl=float(os.environ.get("F5_CACHE_TTL", "600"))), fail_mode,
                       log_payloads=os.environ.get("F5_LOG_PAYLOADS") == "1",
                       deadline=timeout + 1)
     log({"event": "start", "bind": "%s:%s" % (host, port), "fail_mode": fail_mode,
