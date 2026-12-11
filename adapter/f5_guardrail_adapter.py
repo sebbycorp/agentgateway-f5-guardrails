@@ -145,8 +145,19 @@ class F5Client:
                 raise ValueError("F5 outcome is redacted but redactedInput is unchanged")
             return Verdict(path=(), outcome=outcome, redacted=redacted, scan_id=data.get("id"), scanners=hit)
         except Exception as e:  # network, timeout, HTTP error, bad JSON
-            self._down_until = time.monotonic() + self.breaker
-            log({"event": "f5_error", "error": "%s: %s" % (type(e).__name__, e)})
+            # Open the breaker only when F5 itself is unreachable or failing. A slow or
+            # rejected scan of one text (for example a very large one) must not switch
+            # scanning off for every other request.
+            if isinstance(e, urllib.error.HTTPError):
+                down = e.code >= 500
+            elif isinstance(e, urllib.error.URLError):
+                down = not isinstance(e.reason, TimeoutError)
+            else:
+                down = False
+            if down:
+                self._down_until = time.monotonic() + self.breaker
+            log({"event": "f5_error", "breaker_opened": down, "input_chars": len(text),
+                 "error": "%s: %s" % (type(e).__name__, e)})
             return Verdict(path=(), outcome="error")
 
 
