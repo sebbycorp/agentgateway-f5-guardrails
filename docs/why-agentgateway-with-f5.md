@@ -44,7 +44,8 @@ only. The gateway covers all of them with one policy block.
 - Provider credentials stay in the gateway. F5 never holds them.
 - An audit mode per guard, so a policy can be observed on live traffic before it blocks
   anything.
-- A choice of what happens when the guardrail is unreachable: fail open or fail closed.
+- A choice of what happens when the guardrail is unreachable: fail open or fail closed. This
+  build fails closed at the gateway, and nothing passes unscanned while F5 is reachable.
 - The rest of the control plane around the same request: API keys, budgets, cost tracking,
   rate limits, and a trace id that ties the guardrail verdict to the model call.
 
@@ -171,7 +172,7 @@ before the call leaves and the tool result before it comes back. Tested against 
 | SSN in the tool arguments | masked before the call is sent upstream |
 | Docs page containing an example SSN | masked in the tool result before the client sees it |
 | Tool result containing a blocked phrase | result withheld, client gets an error naming the guardrail |
-| Processor stopped (fail open) | tool calls still work |
+| Processor stopped | tool calls are refused (fail closed) |
 
 The last two matter most for agents. A tool result is text that goes straight into the
 model's context, so it is where instructions planted in a web page or document arrive. Here
@@ -186,12 +187,15 @@ false positive, and a good example of why the audit-first rollout matters.
 
 | Check | Result |
 |---|---|
-| End-to-end smoke test, 6 cases on each of 3 providers plus 3 MCP cases | 21 of 21 pass |
-| Unit tests | 47 pass |
+| End-to-end smoke test: 6 cases on each of 3 providers, 3 large-prompt cases, 3 MCP cases | 24 of 24 pass |
+| Unit tests | 66 pass |
 | Blocked word in a model's reply (response side) | rejected, HTTP 403 |
 | Streamed responses | scanned |
 | Responses API and Anthropic Messages API | covered |
-| Adapter stopped (fail open) | clean requests still return 200 |
+| Blocked word buried in a 100 KB and a 400 KB prompt | rejected, HTTP 403 |
+| Clean 100 KB and 400 KB prompts | pass |
+| 1.6 MB prompt (too large to scan in time) | rejected, HTTP 403 |
+| Adapter or MCP processor stopped | requests rejected (fail closed) |
 
 ## Pros
 
@@ -217,22 +221,24 @@ false positive, and a good example of why the audit-first rollout matters.
 - **Added latency.** Each new piece of text costs one F5 call. We measured roughly 150 to
   400 ms per call from the lab to the F5 cloud tenant. Text that F5 cleared is cached for ten
   minutes, so conversation history is not rescanned every turn.
-- **Very large inputs can slip through under fail open.** We measured F5 taking about 9
-  seconds to scan a 100 KB input, longer than the adapter's 5 second limit. With fail open,
-  a text that times out is passed unscanned, so padding a prompt is a way around the
-  guardrail, and long coding-assistant contexts may go unscanned for the same reason. The
-  adapter logs every such case (`error_open`, with the input size). Closing this needs one of:
-  fail closed for texts that could not be scanned, splitting long texts into chunks, or a
-  longer time limit. None is implemented yet.
+- **Large prompts are slower and capped.** Long texts are scanned in 40,000-character pieces.
+  F5 took about 1 second per piece and allowed about 10 scans a second on this tenant, so a
+  100 KB prompt adds about 1.5 seconds, 400 KB about 4 seconds, and anything needing more
+  than roughly 800,000 characters of new text is rejected. An earlier version let text
+  through when a scan timed out, which made padding a prompt a way around the guardrail.
+  That is closed: text F5 could not scan is rejected.
+- **F5's rate limit is a ceiling on the whole gateway.** About 10 scans a second, shared by
+  all traffic, with one scan for each new prompt and each response. Under heavier load
+  requests are rejected, not passed unscanned. Real use needs a higher limit from F5.
 - **Effect on streaming is not measured.** Streamed replies are scanned, but we did not
   measure what that does to time to first token.
 - **An adapter to own.** The gateway and F5 do not speak the same format, so there is a small
   service to deploy, monitor and keep current with both APIs.
 - **Prompts leave your network.** Every prompt and reply is sent to the F5 cloud tenant for
   scanning. That includes traffic to a self-hosted model that would otherwise stay inside.
-- **Fail open is a trade.** As deployed, an F5 outage means traffic flows unscanned. Fail
-  closed is one setting away, at the price of F5 availability becoming gateway availability.
-  A local regex guard in the gateway would give a floor that does not depend on F5.
+- **The guardrail is now in the critical path.** The gateway fails closed, so the two local
+  services must be running for LLM and MCP traffic to flow. Only a confirmed F5 outage can
+  fail open, and that is a setting.
 - **No caller identity in F5 yet.** F5 logs show the source and the trace id but not which
   user, API key or model the scan was for. Its User column shows the owner of the API token
   on every row. The gateway can forward these; it is not wired up.

@@ -88,9 +88,15 @@ class StringsTests(unittest.TestCase):
             {"type": "resource_link", "uri": "https://x/y", "name": "y", "description": "link description"},
             {"type": "image", "data": "QUJD", "mimeType": "image/png"},
             {"type": "future_kind", "payload": {"note": "new shape text"}},
-        ], "_meta": {"trace": "ignored"}}
+        ], "_meta": {"note": "meta text"}}
         texts = [t for _, t in m.collect_texts("response", result)]
-        self.assertEqual(texts, ["embedded doc", "link description", "new shape text"])
+        self.assertEqual(texts, ["embedded doc", "link description", "new shape text", "meta text"])
+
+    def test_skip_applies_to_the_leaf_key_only_and_never_inside_structured_content(self):
+        result = {"content": [{"type": "future", "data": {"text": "nested under data"}, "name": {"label": "nested under name"}}],
+                  "structuredContent": {"data": "sc data string", "name": "sc name", "type": "sc type", "items": [{"uri": "sc uri"}]}}
+        texts = [t for _, t in m.collect_texts("response", result)]
+        self.assertEqual(texts, ["nested under data", "nested under name", "sc data string", "sc name", "sc type", "sc uri"])
 
     def test_embedded_resource_text_is_blocked_and_redacted(self):
         result = {"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "ssn 123-45-6789"}}]}
@@ -146,16 +152,21 @@ class CheckTests(unittest.TestCase):
         out, rec = self.run_check("request", buf, Fake({"x": "error"}), "closed")
         self.assertEqual((out, rec["outcome"]), (m.encode_error("F5 AI Guardrails unavailable"), "error_closed"))
 
+    def test_unscanned_text_is_denied_in_either_mode(self):
+        buf = mcp_request("tools/call", {"name": "search", "arguments": {"query": "x"}})
+        for mode in ("open", "closed"):
+            out, rec = self.run_check("request", buf, Fake({"x": "unscanned"}), mode)
+            self.assertEqual((out, rec["outcome"]), (m.encode_error(m.UNSCANNED_MESSAGE), "reject_unscanned"))
+
     def test_nothing_to_scan_passes_without_f5(self):
         c = Fake()
         out, rec = self.run_check("request", mcp_request("tools/list", None), c)
         self.assertEqual((out, c.calls, rec["texts"]), (m.encode_pass(), [], 0))
 
-    def test_garbage_input_follows_fail_mode(self):
-        out, rec = self.run_check("request", b"\xff\xff\xff", Fake(), "closed")
-        self.assertEqual(out, m.encode_error("F5 AI Guardrails unavailable"))
-        out, rec = self.run_check("request", b"\xff\xff\xff", Fake(), "open")
-        self.assertEqual(out, m.encode_pass())
+    def test_garbage_input_is_denied_in_either_mode(self):
+        for mode in ("open", "closed"):
+            out, rec = self.run_check("request", b"\xff\xff\xff", Fake(), mode)
+            self.assertEqual((out, rec["outcome"]), (m.encode_error(m.UNSCANNED_MESSAGE), "reject_unscanned"))
 
     def test_log_record_has_no_text(self):
         _, rec = self.run_check("request", mcp_request("tools/call", {"name": "search", "arguments": {"query": "secret words"}}), Fake())
