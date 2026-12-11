@@ -126,6 +126,36 @@ the time it adds is measured on every call.
 
 ![Jaeger trace](media/jaeger-trace.png)
 
+### In F5
+
+The F5 project that the gateway scans against. Security owns this screen: each guardrail's
+direction and mode can be changed here and takes effect on the next request, with no gateway
+change.
+
+![F5 project guardrails](media/f5-project.png)
+
+Every scan the gateway sends is in the F5 prompt history with its outcome. The redacted rows
+show the masked text.
+
+![F5 prompt history](media/f5-logs.png)
+
+Opening a blocked entry shows which guardrail made the decision. Here the GenAI
+prompt-injection guardrail blocked while the other three passed.
+
+![F5 log detail](media/f5-log-detail.png)
+
+The F5 dashboard counts the scans and charts blocks per guardrail.
+
+![F5 dashboard](media/f5-dashboard.png)
+
+F5 also ships its own guardrail packages (PII in several languages, EU AI Act, restricted
+topics, adversarial attacks). None are enabled in this lab yet; turning them on needs no
+change on the gateway side.
+
+![F5 guardrail packages](media/f5-guardrail-packages.png)
+
+The user email in these screenshots was replaced with a placeholder before capture.
+
 ### Test results
 
 | Check | Result |
@@ -136,9 +166,6 @@ the time it adds is measured on every call.
 | Streamed responses | scanned |
 | Responses API and Anthropic Messages API | covered |
 | Adapter stopped (fail open) | clean requests still return 200 |
-
-The F5 console itself is not pictured: the lab had API access only. The F5 record is shown
-through the F5 API in step 5 of the demo.
 
 ## Pros
 
@@ -164,6 +191,13 @@ through the F5 API in step 5 of the demo.
 - **Added latency.** Each new piece of text costs one F5 call. We measured roughly 150 to
   400 ms per call from the lab to the F5 cloud tenant. Text that F5 cleared is cached for ten
   minutes, so conversation history is not rescanned every turn.
+- **Very large inputs can slip through under fail open.** We measured F5 taking about 9
+  seconds to scan a 100 KB input, longer than the adapter's 5 second limit. With fail open,
+  a text that times out is passed unscanned, so padding a prompt is a way around the
+  guardrail, and long coding-assistant contexts may go unscanned for the same reason. The
+  adapter logs every such case (`error_open`, with the input size). Closing this needs one of:
+  fail closed for texts that could not be scanned, splitting long texts into chunks, or a
+  longer time limit. None is implemented yet.
 - **Effect on streaming is not measured.** Streamed replies are scanned, but we did not
   measure what that does to time to first token.
 - **An adapter to own.** The gateway and F5 do not speak the same format, so there is a small
@@ -174,10 +208,12 @@ through the F5 API in step 5 of the demo.
   closed is one setting away, at the price of F5 availability becoming gateway availability.
   A local regex guard in the gateway would give a floor that does not depend on F5.
 - **No caller identity in F5 yet.** F5 logs show the source and the trace id but not which
-  user, API key or model the scan was for. The gateway can forward these; it is not wired up.
+  user, API key or model the scan was for. Its User column shows the owner of the API token
+  on every row. The gateway can forward these; it is not wired up.
 - **The gateway UI does not show the scanner name.** It shows "request rejected by webhook
   guardrail". The scanner name is in the HTTP response body, the adapter log and F5.
-- **Scanners are a starter set.** Four demo scanners, untuned. The GenAI prompt-injection
+- **Scanners are a starter set.** Four demo scanners, untuned, and none of F5's built-in
+  packages enabled. The GenAI prompt-injection
   scanner in particular has not been tested for false positives on real traffic.
 - **Not covered.** MCP tool traffic and image generation are outside this integration today.
 

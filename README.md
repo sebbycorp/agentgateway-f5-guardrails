@@ -103,9 +103,13 @@ Behaviour worth knowing:
 - Both the gateway (`failureMode: failOpen`) and the adapter (`F5_FAIL_MODE=open`) fail open.
   To fail closed, change both.
 - A scan adds roughly 150 to 400 ms per new text.
-- One webhook call never waits longer than `F5_TIMEOUT` plus one second in total. After an F5
-  failure the adapter skips F5 for 10 seconds (answering per `F5_FAIL_MODE`) instead of making
-  every request wait out the timeout.
+- One webhook call never waits longer than `F5_TIMEOUT` plus one second in total. When F5 is
+  unreachable or returns a server error, the adapter skips F5 for 10 seconds (answering per
+  `F5_FAIL_MODE`) instead of making every request wait out the timeout. A slow scan of one
+  text does not trigger this.
+- Known gap: a very large text (about 100 KB took F5 9 seconds in testing) can exceed
+  `F5_TIMEOUT`. With `F5_FAIL_MODE=open` it is then passed unscanned and logged as
+  `error_open`. Use `closed`, or raise `F5_TIMEOUT`, where that matters.
 - Re-running `scripts/f5-setup.py` only adds missing starter scanners. It does not reset modes
   changed in the F5 console.
 

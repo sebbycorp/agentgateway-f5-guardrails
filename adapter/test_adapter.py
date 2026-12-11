@@ -270,18 +270,24 @@ class F5ClientTests(unittest.TestCase):
         StubF5.body = {"id": "r1", "redactedInput": "ssn 1", "result": {"outcome": "redacted", "scannerResults": []}}
         self.assertEqual(a.F5Client(self.url, "t", "p").scan("ssn 1", "request", {}).outcome, "error")
 
-    def test_breaker_skips_f5_after_error(self):
+    def test_breaker_trips_on_connection_failure(self):
+        StubF5.body = {"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}
+        c = a.F5Client("http://127.0.0.1:1", "t", "p", timeout=0.5, breaker=30)
+        self.assertEqual(c.scan("x", "request", {}).outcome, "error")
+        c.url = self.url + "/backend/v1/scans"
+        StubF5.seen = {}
+        self.assertEqual(c.scan("y", "request", {}).outcome, "error")
+        self.assertEqual(StubF5.seen, {})
+
+    def test_slow_scan_does_not_trip_breaker(self):
+        # One slow (for example very large) text must not switch scanning off for everyone.
         StubF5.body = {"id": "ok", "result": {"outcome": "cleared", "scannerResults": []}}
         StubF5.delay = 1.0
         c = a.F5Client(self.url, "t", "p", timeout=0.2, breaker=30)
         self.assertEqual(c.scan("x", "request", {}).outcome, "error")
         StubF5.delay = 0
-        StubF5.seen = {}
-        self.assertEqual(c.scan("y", "request", {}).outcome, "error")
-        self.assertEqual(StubF5.seen, {})
-        time.sleep(1.1)  # the single-threaded stub is still finishing the slow first request
-        c2 = a.F5Client(self.url, "t", "p", timeout=0.2, breaker=0)
-        self.assertEqual(c2.scan("y", "request", {}).outcome, "cleared")
+        time.sleep(1.1)  # the single-threaded stub is still finishing the slow request
+        self.assertEqual(c.scan("y", "request", {}).outcome, "cleared")
 
     def test_f5client_timeout_is_error(self):
         StubF5.delay = 1.0
